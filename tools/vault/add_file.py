@@ -1,4 +1,4 @@
-"""Add a file to the password-protected "yugender" tab (yugender.html).
+"""Add a file to the password-protected "others" tab (others.html).
 
 The file and the file list (manifest) are encrypted before they reach the repo, so the public repo only holds
 scrambled bytes. The password is never stored anywhere.
@@ -10,7 +10,7 @@ Usage (from the repo root):
 The password is read from the VAULT_PASSWORD environment variable, or asked for.
 
 Format of every .bin file: b"V1" | salt (16 bytes) | iv (12 bytes) | AES-256-GCM ciphertext + tag.
-Key = PBKDF2-HMAC-SHA256(password, salt, 600000 iterations). yugender.html decrypts the same format.
+Key = PBKDF2-HMAC-SHA256(password, salt, 600000 iterations). others.html decrypts the same format.
 """
 import datetime
 import getpass
@@ -25,7 +25,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-VAULT = os.path.join(ROOT, "vault", "yugender")
+VAULT = os.path.join(ROOT, "vault", "others")
 MANIFEST = os.path.join(VAULT, "manifest.bin")
 ITER = 600_000
 MAGIC = b"V1"
@@ -88,7 +88,7 @@ def main():
                   "added": datetime.date.today().isoformat()})
     with open(MANIFEST, "wb") as f:
         f.write(encrypt(json.dumps(items).encode(), pw))
-    print(f"added {name} as vault/yugender/{fid} ({len(items)} file(s) in the list)")
+    print(f"added {name} as vault/others/{fid} ({len(items)} file(s) in the list)")
 
 
 if __name__ == "__main__":

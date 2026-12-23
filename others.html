@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>yugender · shaurya madukuri</title>
+  <title>others · shaurya madukuri</title>
   <meta name="robots" content="noindex, nofollow" />
   <meta name="theme-color" content="#0d0d0e" />
   <meta name="color-scheme" content="dark" />
@@ -35,7 +35,7 @@
         <a href="index.html#projects">projects</a>
         <a href="index.html#work">work</a>
         <a href="blog.html">writing</a>
-        <a href="yugender.html" class="active">yugender</a>
+        <a href="others.html" class="active">others</a>
         <a href="cv.pdf" target="_blank" rel="noopener">cv&nbsp;↗</a>
       </nav>
     </div>
@@ -43,7 +43,7 @@
 
   <main class="page">
     <p class="kicker">password protected.</p>
-    <h1>yugender</h1>
+    <h1>others</h1>
 
     <form id="lock" class="lock" autocomplete="off">
       <input id="pw" type="password" placeholder="password" aria-label="password" required />
@@ -64,7 +64,7 @@
   <script>
     // Files are AES-256-GCM encrypted (format from tools/vault/add_file.py): "V1" | salt 16 | iv 12 | ciphertext+tag.
     // Key = PBKDF2-SHA256(password, salt, 600000). Everything is decrypted here in the browser; the password never leaves it.
-    const DIR = 'vault/yugender/';
+    const DIR = 'vault/others/';
     const enc = new TextEncoder();
     let password = null;
 

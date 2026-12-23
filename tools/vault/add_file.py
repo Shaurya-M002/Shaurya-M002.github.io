@@ -6,6 +6,7 @@ scrambled bytes. The password is never stored anywhere.
 Usage (from the repo root):
     uv run --no-project --with cryptography python tools/vault/add_file.py <file> "<title shown in the list>"
     uv run --no-project --with cryptography python tools/vault/add_file.py --list
+    uv run --no-project --with cryptography python tools/vault/add_file.py --remove <file id from --list>
 The password is read from the VAULT_PASSWORD environment variable, or asked for.
 
 Format of every .bin file: b"V1" | salt (16 bytes) | iv (12 bytes) | AES-256-GCM ciphertext + tag.
@@ -60,6 +61,17 @@ def main():
     if sys.argv[1:] == ["--list"]:
         for it in items:
             print(f'{it["added"]}  {it["file"]}  {it["name"]}  —  {it["title"]}')
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "--remove":
+        fid = sys.argv[2]
+        if not any(it["file"] == fid for it in items):
+            sys.exit(f"{fid} is not in the list")
+        items = [it for it in items if it["file"] != fid]
+        with open(MANIFEST, "wb") as f:
+            f.write(encrypt(json.dumps(items).encode(), pw))
+        if os.path.exists(os.path.join(VAULT, fid)):
+            os.remove(os.path.join(VAULT, fid))
+        print(f"removed {fid} ({len(items)} file(s) left)")
         return
     if len(sys.argv) != 3:
         sys.exit(__doc__)

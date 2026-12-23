@@ -42,8 +42,25 @@
   </header>
 
   <main class="page">
-    <p class="kicker">password protected.</p>
     <h1>others</h1>
+
+    <section id="public">
+      <h2>public</h2>
+      <ul class="list files">
+        <li>
+          <div>
+            <span class="t">Copilot prompt: MCP Mediator deck + technical document</span>
+            <span class="meta">paste it into Copilot to generate the 8-slide deck and a technical design doc</span>
+          </div>
+          <div style="display:flex;gap:0.5rem;flex-shrink:0">
+            <button id="pub-copy" class="btn primary" type="button">copy</button>
+            <a class="btn" href="files/mcp-mediator-copilot-prompt.md" download>download</a>
+          </div>
+        </li>
+      </ul>
+    </section>
+
+    <h2>password protected</h2>
 
     <form id="lock" class="lock" autocomplete="off">
       <input id="pw" type="password" placeholder="password" aria-label="password" required />
@@ -141,6 +158,30 @@
       });
       if (!items.length) ul.innerHTML = '<li>no files yet.</li>';
     }
+
+    // Public prompt: fetched on load so the click can copy straight away (keeps Safari's clipboard permission).
+    (() => {
+      const cp = document.getElementById('pub-copy');
+      let text = null;
+      fetch('files/mcp-mediator-copilot-prompt.md', { cache: 'no-store' }).then((r) => r.text()).then((t) => { text = t; });
+      cp.onclick = async () => {
+        try {
+          if (text === null) text = await (await fetch('files/mcp-mediator-copilot-prompt.md')).text();
+          await navigator.clipboard.writeText(text);
+          cp.textContent = 'copied ✓';
+        } catch (e) {
+          let ta = document.getElementById('pub-text');
+          if (!ta) {
+            ta = document.createElement('textarea'); ta.id = 'pub-text'; ta.readOnly = true; ta.value = text || '';
+            ta.style.cssText = 'width:100%;height:16rem;margin-top:0.6rem;font:400 0.78rem var(--mono);background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:0.8rem';
+            cp.closest('li').after(ta);
+          }
+          ta.focus(); ta.select();
+          cp.textContent = 'select + copy below';
+        }
+        setTimeout(() => { cp.textContent = 'copy'; }, 2500);
+      };
+    })();
 
     document.getElementById('lock').addEventListener('submit', async (e) => {
       e.preventDefault();

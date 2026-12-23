@@ -113,11 +113,23 @@
           const cp = document.createElement('button'); cp.className = 'btn primary'; cp.type = 'button'; cp.textContent = 'copy';
           cp.onclick = async () => {
             cp.disabled = true; cp.textContent = 'decrypting…';
+            // ClipboardItem with a promise keeps the click's permission in Safari while the file decrypts.
+            const textP = fetchBin(it.file).then((b) => decrypt(b, password)).then((p) => new TextDecoder().decode(p));
             try {
-              const text = new TextDecoder().decode(await decrypt(await fetchBin(it.file), password));
-              await navigator.clipboard.writeText(text);
+              if (window.ClipboardItem) {
+                await navigator.clipboard.write([new ClipboardItem({ 'text/plain': textP.then((t) => new Blob([t], { type: 'text/plain' })) })]);
+              } else {
+                await navigator.clipboard.writeText(await textP);
+              }
               cp.textContent = 'copied ✓';
-            } catch (e) { cp.textContent = 'failed, retry'; }
+            } catch (e) {
+              try {   // clipboard blocked: show the text so it can be selected and copied by hand
+                const ta = document.createElement('textarea'); ta.value = await textP; ta.readOnly = true;
+                ta.style.cssText = 'width:100%;height:16rem;margin-top:0.6rem;font:400 0.78rem var(--mono);background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:0.8rem';
+                li.after(ta); ta.focus(); ta.select();
+                cp.textContent = 'select + copy below';
+              } catch (e2) { cp.textContent = 'failed, retry'; }
+            }
             cp.disabled = false;
             setTimeout(() => { cp.textContent = 'copy'; }, 2500);
           };

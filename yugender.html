@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>yugender · shaurya madukuri</title>
+  <meta name="robots" content="noindex, nofollow" />
+  <meta name="theme-color" content="#0d0d0e" />
+  <meta name="color-scheme" content="dark" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" />
+  <link rel="stylesheet" href="site.css?v=1" />
+  <style>
+    .lock { display: flex; gap: 0.7rem; flex-wrap: wrap; margin-top: 0.4rem; }
+    .lock input {
+      flex: 1 1 240px; font: 400 0.95rem var(--mono); color: var(--fg); background: var(--panel);
+      border: 1px solid var(--line); border-radius: 999px; padding: 0.78rem 1.2rem; outline: none;
+    }
+    .lock input:focus { border-color: #3d3c39; }
+    .msg { font: 400 0.8rem var(--mono); color: var(--muted); margin-top: 1rem; min-height: 1.2em; }
+    .msg.err { color: var(--accent); }
+    .files li { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+    .files .meta { display: block; font: 400 0.75rem var(--mono); color: var(--faint); margin-top: 0.25rem; }
+    .files .t { color: var(--fg); }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="wrap">
+      <a href="index.html" class="logo">shaurya madukuri</a>
+      <nav class="nav-links">
+        <a href="index.html#projects">projects</a>
+        <a href="index.html#work">work</a>
+        <a href="blog.html">writing</a>
+        <a href="yugender.html" class="active">yugender</a>
+        <a href="cv.pdf" target="_blank" rel="noopener">cv&nbsp;↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <p class="kicker">password protected.</p>
+    <h1>yugender</h1>
+
+    <form id="lock" class="lock" autocomplete="off">
+      <input id="pw" type="password" placeholder="password" aria-label="password" required />
+      <button class="btn primary" type="submit">unlock</button>
+    </form>
+    <p id="msg" class="msg" role="status"></p>
+
+    <section id="vault" hidden>
+      <h2>files</h2>
+      <ul id="files" class="list files"></ul>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <div class="wrap"><span>shoreyaww · 2026</span><span><a href="index.html">home</a> · <a href="https://x.com/shaurya_mk" target="_blank" rel="noopener">@shaurya_mk</a></span></div>
+  </footer>
+  <script src="site.js?v=1"></script>
+  <script>
+    // Files are AES-256-GCM encrypted (format from tools/vault/add_file.py): "V1" | salt 16 | iv 12 | ciphertext+tag.
+    // Key = PBKDF2-SHA256(password, salt, 600000). Everything is decrypted here in the browser; the password never leaves it.
+    const DIR = 'vault/yugender/';
+    const enc = new TextEncoder();
+    let password = null;
+
+    async function decrypt(buf, pw) {
+      const b = new Uint8Array(buf);
+      if (b[0] !== 86 || b[1] !== 49) throw new Error('bad file');   // "V1"
+      const salt = b.slice(2, 18), iv = b.slice(18, 30), ct = b.slice(30);
+      const base = await crypto.subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveKey']);
+      const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 600000, hash: 'SHA-256' },
+        base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+      return crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+    }
+
+    async function fetchBin(name) {
+      const r = await fetch(DIR + name, { cache: 'no-store' });
+      if (!r.ok) throw new Error('missing ' + name);
+      return r.arrayBuffer();
+    }
+
+    const fmtSize = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.round(n / 1024) + ' KB';
+    const msg = (t, err) => { const m = document.getElementById('msg'); m.textContent = t; m.classList.toggle('err', !!err); };
+
+    function render(items) {
+      const ul = document.getElementById('files');
+      ul.textContent = '';
+      items.forEach((it) => {
+        const li = document.createElement('li');
+        const left = document.createElement('div');
+        const t = document.createElement('span'); t.className = 't'; t.textContent = it.title;
+        const m = document.createElement('span'); m.className = 'meta'; m.textContent = `${it.name} · ${fmtSize(it.size)} · added ${it.added}`;
+        left.append(t, m);
+        const btn = document.createElement('button'); btn.className = 'btn'; btn.type = 'button'; btn.textContent = 'download';
+        btn.onclick = async () => {
+          btn.disabled = true; btn.textContent = 'decrypting…';
+          try {
+            const plain = await decrypt(await fetchBin(it.file), password);
+            const url = URL.createObjectURL(new Blob([plain], { type: it.type }));
+            const a = document.createElement('a'); a.href = url; a.download = it.name; document.body.append(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 10000);
+            btn.textContent = 'download';
+          } catch (e) { btn.textContent = 'failed, retry'; }
+          btn.disabled = false;
+        };
+        li.append(left, btn);
+        ul.append(li);
+      });
+      if (!items.length) ul.innerHTML = '<li>no files yet.</li>';
+    }
+
+    document.getElementById('lock').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const pw = document.getElementById('pw').value;
+      msg('unlocking…');
+      try {
+        const items = JSON.parse(new TextDecoder().decode(await decrypt(await fetchBin('manifest.bin'), pw)));
+        password = pw;
+        render(items);
+        document.getElementById('lock').hidden = true;
+        document.getElementById('vault').hidden = false;
+        msg('');
+      } catch (err) {
+        msg('wrong password.', true);
+      }
+    });
+  </script>
+</body>
+</html>

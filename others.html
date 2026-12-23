@@ -108,7 +108,23 @@
           } catch (e) { btn.textContent = 'failed, retry'; }
           btn.disabled = false;
         };
-        li.append(left, btn);
+        const btns = document.createElement('div'); btns.style.cssText = 'display:flex;gap:0.5rem;flex-shrink:0';
+        if ((it.type || '').startsWith('text/') || /\.(md|txt)$/i.test(it.name)) {
+          const cp = document.createElement('button'); cp.className = 'btn primary'; cp.type = 'button'; cp.textContent = 'copy';
+          cp.onclick = async () => {
+            cp.disabled = true; cp.textContent = 'decrypting…';
+            try {
+              const text = new TextDecoder().decode(await decrypt(await fetchBin(it.file), password));
+              await navigator.clipboard.writeText(text);
+              cp.textContent = 'copied ✓';
+            } catch (e) { cp.textContent = 'failed, retry'; }
+            cp.disabled = false;
+            setTimeout(() => { cp.textContent = 'copy'; }, 2500);
+          };
+          btns.append(cp);
+        }
+        btns.append(btn);
+        li.append(left, btns);
         ul.append(li);
       });
       if (!items.length) ul.innerHTML = '<li>no files yet.</li>';

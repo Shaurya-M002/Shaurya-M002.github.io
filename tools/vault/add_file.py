@@ -31,6 +31,7 @@ ITER = 600_000
 MAGIC = b"V1"
 
 mimetypes.add_type("application/vnd.openxmlformats-officedocument.presentationml.presentation", ".pptx")
+mimetypes.add_type("text/markdown", ".md")
 
 
 def _key(pw, salt):

@@ -53,8 +53,18 @@
             <span class="meta">paste it into Copilot to generate the 8-slide deck and a technical design doc</span>
           </div>
           <div style="display:flex;gap:0.5rem;flex-shrink:0">
-            <button id="pub-copy" class="btn primary" type="button">copy</button>
+            <button class="btn primary pub-copy" type="button" data-file="files/mcp-mediator-copilot-prompt.md">copy</button>
             <a class="btn" href="files/mcp-mediator-copilot-prompt.md" download>download</a>
+          </div>
+        </li>
+        <li>
+          <div>
+            <span class="t">Reference doc: MCP Mediator integration with the agent registry</span>
+            <span class="meta">README-style guide: onboarding, registry fields, two-token runtime, testing, promotion</span>
+          </div>
+          <div style="display:flex;gap:0.5rem;flex-shrink:0">
+            <button class="btn primary pub-copy" type="button" data-file="files/mcp-mediator-registry-integration.md">copy</button>
+            <a class="btn" href="files/mcp-mediator-registry-integration.md" download>download</a>
           </div>
         </li>
       </ul>
@@ -159,29 +169,30 @@
       if (!items.length) ul.innerHTML = '<li>no files yet.</li>';
     }
 
-    // Public prompt: fetched on load so the click can copy straight away (keeps Safari's clipboard permission).
-    (() => {
-      const cp = document.getElementById('pub-copy');
+    // Public files: fetched on load so the click can copy straight away (keeps Safari's clipboard permission).
+    document.querySelectorAll('.pub-copy').forEach((cp) => {
+      const file = cp.dataset.file;
       let text = null;
-      fetch('files/mcp-mediator-copilot-prompt.md', { cache: 'no-store' }).then((r) => r.text()).then((t) => { text = t; });
+      fetch(file, { cache: 'no-store' }).then((r) => r.text()).then((t) => { text = t; });
       cp.onclick = async () => {
         try {
-          if (text === null) text = await (await fetch('files/mcp-mediator-copilot-prompt.md')).text();
+          if (text === null) text = await (await fetch(file)).text();
           await navigator.clipboard.writeText(text);
           cp.textContent = 'copied ✓';
         } catch (e) {
-          let ta = document.getElementById('pub-text');
+          const li = cp.closest('li');
+          let ta = li.nextElementSibling && li.nextElementSibling.tagName === 'TEXTAREA' ? li.nextElementSibling : null;
           if (!ta) {
-            ta = document.createElement('textarea'); ta.id = 'pub-text'; ta.readOnly = true; ta.value = text || '';
+            ta = document.createElement('textarea'); ta.readOnly = true; ta.value = text || '';
             ta.style.cssText = 'width:100%;height:16rem;margin-top:0.6rem;font:400 0.78rem var(--mono);background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:0.8rem';
-            cp.closest('li').after(ta);
+            li.after(ta);
           }
           ta.focus(); ta.select();
           cp.textContent = 'select + copy below';
         }
         setTimeout(() => { cp.textContent = 'copy'; }, 2500);
       };
-    })();
+    });
 
     document.getElementById('lock').addEventListener('submit', async (e) => {
       e.preventDefault();

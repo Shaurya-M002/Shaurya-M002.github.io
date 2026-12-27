@@ -7,7 +7,7 @@ You can integrate in two ways:
 - **Self-service (Registry UI):** use the MCP Servers and Agents tabs. Best for non-technical owners. This is the "no-code" path.
 - **Code-first (ADK Agent Starter Kit):** declare the server in `tools.yaml`, test locally, and promote with `scripts/promote.py`. Best for domain developers.
 
-Both paths end in the same Registry records, the same Kafka outbox event and the same Redis catalogue entry.
+Both paths end in the same Registry records, the same Kafka outbox event (for agents and skills) and the same capability descriptor served to the orchestrator.
 
 > **Legend:** ✅ exists today · 🛠 change needed in the Registry (proposed by this kit) · ❓ to confirm with the owning team.
 > Worked example used throughout: **`writeup_agent`** calling **`client_data_mcp`** (app ID 100001).
@@ -29,6 +29,7 @@ Both paths end in the same Registry records, the same Kafka outbox event and the
 - [10. Testing It All Together](#10-testing-it-all-together)
 - [11. Environments, Limits and Troubleshooting](#11-environments-limits-and-troubleshooting)
 - [12. Promote to DEV Environment and Beyond](#12-promote-to-dev-environment-and-beyond)
+- [13. Code Changes in the Registry Repos](#13-code-changes-in-the-registry-repos)
 - [Appendix A. Who Does What](#appendix-a-who-does-what)
 - [Appendix B. Open Questions](#appendix-b-open-questions)
 
@@ -40,21 +41,31 @@ Both paths end in the same Registry records, the same Kafka outbox event and the
 
 1. A domain team creates a capability (agent, skill or tool) in the **Registry** UI, or with the starter kit's promotion script.
 2. After maker-checker approval, the **Registry service** writes the capability to **Postgres** (`registry_config`) and, in the same transaction, a row to the **Kafka outbox** table. If either write fails, both roll back.
-3. The outbox row starts as `pending` and becomes `sent` when Kafka acknowledges it (3 attempts). Otherwise it becomes `failed`, or `superseded` if a newer event replaced it.
+3. After commit, `kafka_publisher.drain_pending` publishes the outbox row (key `agent_registry_updates`, source system `agent-registry`). The row starts as `pending` and becomes `sent` when Kafka acknowledges it. After `KAFKA_OUTBOX_MAX_ATTEMPTS` failures (default **10**) it becomes `failed`, or `superseded` if a newer event replaced it. Only **approved agents and skills** are published. **Tools and RAG connectors emit nothing.**
 4. **VaaS** (Vector as a Service) consumes the topic, embeds the searchable fields (display name, description, document ID, prompts) and stores them in the vector DB.
-5. The **Redis** cache holds the full catalogue. The orchestrator loads it at pod start.
-6. At runtime the **orchestrator** splits the banker's query into intents, asks VaaS for matching capability IDs, looks them up in the Redis catalogue and calls the agent. The agent then calls its MCP servers **directly**, using the MCP URL and auth scope stored on the server record.
+5. The registry service caches reads through `common-sdk`'s `cache_backend` (in-memory by default, Hazelcast as a POC; Redis would be a new provider). Operators clear it with `POST /api/v1/cache/clear` (**Settings → Tech Ops** in the UI).
+6. The **orchestrator** keeps a **local copy** of the registry. Per the *Capability Registry – orchestrator requirements and API* spec, it refreshes every minute with `GET /v1/capabilities` and an `ETag` (`304` if nothing changed). The KT described this copy as a Redis catalogue loaded at pod start ❓.
+7. At runtime the orchestrator splits the banker's query into intents, asks the registry for the top-k candidates per intent (`POST /v1/capabilities:search`), validates the plan against its local copy, and reads the capability's **invocation block** (`GET /v1/capabilities/{id}`) to call it. The agent then calls its MCP servers **directly**, using the MCP URL and auth scope stored on the server record.
+
+### Where this lives in code ✅
+
+| Repo | What is there | Relevant to the Mediator |
+| --- | --- | --- |
+| `registry-service` (FastAPI, SQLAlchemy, Alembic, Python/uv) | `src/app/models` (Pydantic: `ToolConfig`, `AgentConfig`, `SkillConfig`, enums), `db_models.py` (`AgentRow`, `ToolRow`, `SkillRow`, junction tables), `repositories/` (`tool_repo.py`, `agent_repo.py`, `kafka_outbox_repo.py`, `promotion_repo.py`, …), `services/` (`registry_service.py`, `capabilities_service.py`, `mcp_registry_client.py`, `metadata_validator.py`, `conflict_detector.py`, `kafka_publisher.py`, `authorization.py`, `cache_backend.py`, …), `routers/` (`agents`, `tools`, `skills`, `mcp_servers`, `capabilities`, `approvals`, `cache`, `kafka_outbox`, …) | `mcp_registry_client.py` already lists MCP servers from the Enterprise MCP Registry and embeds MCP tool refs in agents. The capability descriptor comes from `capabilities_service.py`. |
+| `registry-ui` (Angular 20, standalone components, Angular Material) | `src/app/` folders: `agents`, `skills`, `mcp-servers` (custom MCP servers merged with enterprise-registry servers, card list, skill-style detail), `promotions`, `settings` (Tech Ops), `usage`, `rag-pipeline-onboarding`. Calls `/<ui-base>/registry/api/v1/*`, proxied to `localhost:8091/api/v1/*` in development. | The MCP server detail page and the Tools picker are where the new fields and approval badges go |
+
+Both repos follow the **spec-hub** workflow: read `AGENTS.md` first, and put a spec under `spec-hub/local/specs/<date>-<jira>-<slug>/` before changing code. Jira keys use the team's project prefix.
 
 ### What the Mediator changes
 
-The Mediator changes **only one hop: agent → MCP server**. The UI, orchestrator, VaaS, Kafka outbox, persona matching and the MCP servers themselves stay the same.
+The Mediator changes **only one hop: agent → MCP server**. The UI, orchestrator, VaaS, Kafka outbox, persona matching and the MCP servers themselves stay the same. In the registry, the change comes down to what goes in the capability descriptor's **`invocation`** and **`policy`** blocks (see [Section 5](#5-register-the-server-in-the-registry)).
 
 ```mermaid
 flowchart LR
     B[Banker] --> UI[Octo / Registry UI]
     UI --> O[Orchestrator]
-    O -- intents --> V[(VaaS)]
-    O -- catalogue --> R[(Redis)]
+    O -- "search / GET /v1/capabilities (ETag)" --> API[Registry API]
+    API -- top-k --> V[(VaaS)]
     O --> A[Agent<br/>e.g. writeup_agent]
     A -- "Authorization + X-Agent-Authorization" --> M{{MCP Mediator<br/>/mcp/&lt;id&gt;/mcp}}
     M -- verify agent + user --> C[(IdP)]
@@ -66,7 +77,8 @@ flowchart LR
       REG[Registry UI / promote.py] --> SVC[Registry service]
       SVC --> PG[(Postgres registry_config<br/>+ Kafka outbox)]
       PG --> K[[Kafka]] --> V
-      SVC --> R
+      SVC --> CA[(cache_backend<br/>in-memory / Hazelcast)]
+      SVC --> API
     end
 ```
 
@@ -97,6 +109,7 @@ Before you start, make sure you have the following.
 | Mediator admin UI access | Server owner | Through the Mediator Ops team |
 | IdP agent client (`<uuid>-agent`) | Agent owner | See [Section 6](#6-give-the-agent-an-idp-identity) |
 | Local setup for code-first (Git, Python, uv, model access) | Domain developer | Follow the ADK Agent Starter Kit README, Sections 0–5 |
+| Local registry service (only if you change the Registry itself) | Registry team | `uv run uvicorn src.app.main:app --host 0.0.0.0 --port 8091 --log-config src/app/logging.json`, Swagger at `http://localhost:8091/docs`, tests with `uv run pytest`. The UI runs against it through `proxy.conf.json`, or against QA with the CP override. |
 | Network path from your runtime to the Mediator host | Platform | Network change request if blocked ❓ |
 
 ---
@@ -200,21 +213,51 @@ For `client_data_mcp` today: the MCP URL is `https://<server-host>/mcp` (direct)
 
 ### Validation on save 🛠
 
-The Registry service should reject the save (with a clear message, before maker-checker) if any of these checks fail:
+The Registry service should reject the save with `HTTP 400` and a clear message, before maker-checker, if any of these checks fail. These checks belong next to the existing ones in `metadata_validator.py` / `registry_service.py`.
 
-1. The server exists and is certified in the Enterprise MCP Registry for this environment.
+1. The server exists and is certified in the Enterprise MCP Registry for this environment. `mcp_registry_client.py` already calls the Enterprise MCP Registry, so extend it.
 2. The Mediator discovery URL answers: `https://<mediator host>/.well-known/oauth-protected-resource/mcp/<MCP_ID>`. Note that `.well-known` goes after the **origin**, not after `/mcp/<id>`.
-3. The endpoint host matches the Registry environment, so a DEV host can never be saved in UAT or PROD.
+3. The endpoint host matches the Registry environment, so a DEV host can never be saved in UAT or PROD. The service already derives its environment server-side from `DEPLOYMENT_ENV` (as promotions do), so resolve the Mediator host from that and never take it from the client.
 4. At least one tool is `approved`.
 
 ### What happens downstream
 
 | Component | Change |
 | --- | --- |
-| Postgres `registry_config` | New connection fields on the MCP server row 🛠 |
-| Kafka outbox → VaaS | **No change.** Tools are not in the outbox payload, and the search contract (display name, description, document ID, prompts) is unchanged. |
-| Redis catalogue | Carries the **resolved Mediator endpoint** and the approved tool list, so the orchestrator picks them up 🛠 |
-| Cache refresh | Automatic on insert, update or delete. If it fails, an admin can use **Settings → Tech Ops → Clear cache**. |
+| Postgres (`ToolRow` / MCP server row) | New connection fields, added through an **Alembic migration**. Migrations run automatically at startup (`main.py` lifespan). 🛠 |
+| Kafka outbox → VaaS | **No change.** The outbox only carries approved agents and skills, never tools, and the search contract (display name, description, document ID, prompts) is unchanged. |
+| Capability descriptor (`GET /v1/capabilities`, `GET /v1/capabilities/{id}`) | The `invocation` block carries the **resolved Mediator endpoint**, and `policy` carries the auth scheme and grant (see below) 🛠. The `registry_version` / `ETag` changes, so the orchestrator picks it up on its next refresh, within about a minute. |
+| Registry cache (`cache_backend`) | Invalidated automatically on insert, update or delete. If it isn't, an admin uses **Settings → Tech Ops → Clear cache** (`POST /api/v1/cache/clear`). |
+
+### Capability descriptor: the `invocation` and `policy` blocks 🛠
+
+The orchestrator requirements spec defines the descriptor that A1/A2 return in six groups: **Identity, Matching, Contract, Invocation, Policy, Operational**. It has one firm rule: the descriptor holds everything needed to call the capability, and **never secrets or tokens** (REG-F-07). The Mediator fits into it as follows:
+
+```json
+{
+  "id": "client_data_mcp.get_primary_data",
+  "kind": "tool",
+  "status": "active",
+  "invocation": {
+    "protocol": "mcp",
+    "mcp_server": "client_data_mcp",
+    "tool_name": "get_primary_data",
+    "endpoint": "https://mediator-dev.example.internal/mcp/<MCP_ID>/mcp",
+    "connection_mode": "mediator",
+    "transport": "streamable_http"
+  },
+  "policy": {
+    "auth_scheme": "mcp_mediator_oauth",
+    "auth_grant": "agent_on_behalf_of_user",
+    "requires_agent_token": true,
+    "tool_approval_status": "approved",
+    "required_entitlements": ["..."],
+    "data_classification": "..."
+  }
+}
+```
+
+The `protocol`, `mcp_server`, `tool_name`, `endpoint`, `required_entitlements` and `data_classification` fields are in the spec. The fields `connection_mode`, `transport`, `auth_scheme` values, `auth_grant`, `requires_agent_token` and `tool_approval_status` are proposed ❓. The orchestrator reads `invocation.endpoint` and `policy.auth_grant` to decide which two tokens to fetch ([Section 8](#8-agent-runtime-changes-two-tokens)). The descriptor should only list tools whose status is `approved`.
 
 ### Example: `client_data_mcp` after the change
 
@@ -253,12 +296,14 @@ Every Registry agent that calls a Mediator-fronted server needs an **IdP agent i
 2. Select the MCP server (`client_data_mcp`) and only its **approved** tools. With the 🛠 change, unapproved tools are greyed out.
 3. In **Experience**, confirm the interfaces (Chatbot, API, Email, Agent-as-tool, Auto-trigger). The interface decides which token flow applies:
 
-| Interface (Registry Experience tab) | Who triggers it | Mediator flow | `auth_grant` |
-| --- | --- | --- | --- |
-| Chatbot (Octo Chat) | Banker online | Agent on behalf of a human | `agent_on_behalf_of_user` |
-| Auto-trigger / Feed / Email | No human online | AI agent, acting as a FID or service client | `agent_functional_id_authorization` or `agent_authorization` |
-| API (server-to-server, M2M) | Batch job | Machine | `client_credentials` |
-| Developer testing | You, in VS Code or MCP Inspector | Interactive (loopback login) | n/a |
+| Interface (Registry Experience tab) | `metadata.interfaces` keys | Who triggers it | Mediator flow | `auth_grant` |
+| --- | --- | --- | --- | --- |
+| Chatbot (Octo Chat) | `chatbot`, `chatbot_*` channel variants | Banker online | Agent on behalf of a human | `agent_on_behalf_of_user` |
+| Auto-trigger / Feed / Email | `autoTrigger`, `autoTrigger_schedule`, … | No human online | AI agent, acting as a FID or service client | `agent_functional_id_authorization` or `agent_authorization` |
+| API (server-to-server, M2M) | `api`, `api_*` | Batch job | Machine | `client_credentials` |
+| Developer testing | n/a | You, in VS Code or MCP Inspector | Interactive (loopback login) | n/a |
+
+The allowed `metadata.interfaces` keys are enforced by the registry service: any unknown key is rejected with `HTTP 400`. Derive `auth_grant` from these keys by default, and let the owner override it only where the server allows it 🛠.
 
 4. Save. The change goes through the usual maker-checker approval before the Registry writes it to Postgres and the outbox.
 
@@ -409,7 +454,7 @@ sequenceDiagram
     participant C as IdP
     participant S as client_data_mcp
     B->>O: "Write up the client summary for client <CLIENT_ID>"
-    O->>O: VaaS match → Redis catalogue → Mediator endpoint
+    O->>O: registry search (VaaS) → local copy → invocation.endpoint = Mediator
     O->>M: tools/call get_primary_data (Authorization + X-Agent-Authorization)
     M->>C: verify agent token + banker
     M->>M: tool approved? caller within limit?
@@ -482,8 +527,8 @@ Mediator Ops can raise these. Send the expected TPS per agent.
 | `502` / `504` | The Mediator can't reach the upstream | Retry, then contact Mediator Ops |
 | Tool missing from `tools/list` | The tool is pending, prohibited or changed | Ask the server owner to approve it |
 | Login stuck on "redirect URI mismatch" | One of the two callbacks isn't registered | Register both, or wait for the IdP workflow |
-| Agent still calls the old URL | The Redis catalogue is stale | Registry **Settings → Tech Ops → Clear cache** (admin) |
-| Server change not searchable in Octo | The outbox row is `failed` or `pending` | Check **Tech Ops → Kafka outbox**. Use the event ID to trace it in the RAG ingestion table. |
+| Agent still calls the old URL | The registry cache or the orchestrator's local copy is stale | Registry **Settings → Tech Ops → Clear cache** (`POST /api/v1/cache/clear`, admin), then wait for the next `ETag` refresh (about a minute) |
+| Agent change not searchable in Octo | The outbox row is `failed` (after 10 attempts) or still `pending` | Check **Tech Ops → Kafka outbox**. Use the event ID to trace it in the RAG ingestion table. A change to a tool or MCP server emits no event, so only the agents that use it show up. |
 
 Still stuck? Collect the request (without tokens or secrets), the full response, the MCP ID and the environment, and send them to Mediator Ops.
 
@@ -543,6 +588,8 @@ Proposed dry-run checks for Mediator servers 🛠:
 
 ### Step 3: Move up the environments
 
+The registry derives the target environment **server-side** from `DEPLOYMENT_ENV`, so clients never send it. A config moves through `DRAFT → REVIEW → APPROVED_DEV → APPROVED_UAT → APPROVED_PROD`. Creating an agent, tool or skill with `POST /api/v1/{agents|tools|skills}` stages a promotion row in the same transaction (a payload with status `DRAFT` stays a draft). The Mediator host must follow the same rule: it is resolved from `DEPLOYMENT_ENV`, never copied from the source environment.
+
 | From → To | Registry step | Mediator step (repeat per environment) |
 | --- | --- | --- |
 | Local → pre-dev | `promote.py` or **New agent** wizard | Mediator DEV: onboarded, tools approved |
@@ -559,6 +606,40 @@ Proposed dry-run checks for Mediator servers 🛠:
 
 ---
 
+## 13. Code Changes in the Registry Repos
+
+This is for the Registry team. The 🛠 items above map to these files. Start each change with a spec under `spec-hub/local/specs/<date>-<jira>-<slug>/`, as `AGENTS.md` requires.
+
+### `registry-service`
+
+| File | Change |
+| --- | --- |
+| `src/app/models/enums.py` | Add a `ConnectionMode` enum (`direct`, `mediator`), an `AuthGrant` enum and a `ToolApprovalStatus` enum (`pending`, `approved`, `prohibited`, `changed`) |
+| `src/app/models/tool.py` (and the MCP server model) | Add the `connection.*` fields from [Section 5](#5-register-the-server-in-the-registry) to `ToolConfig`, `ToolConfigCreate` and `ToolConfigUpdate`, plus `approval_status` on each discovered tool |
+| `src/app/models/agent.py` | Add `agent_identity.agent_client_id` to `AgentConfig` |
+| `src/app/db_models.py` + `migrations/` | New columns on `ToolRow` / the MCP server table, in one Alembic revision. It runs automatically at startup, and is a no-op on databases that already have it. |
+| `src/app/config.py` | `MEDIATOR_HOST` per environment, keyed by `DEPLOYMENT_ENV`. Never per request. |
+| `src/app/services/mcp_registry_client.py` | Extend the Enterprise MCP Registry lookup: check the server is certified for this environment, and resolve `mediator_server_id` |
+| New `src/app/services/mediator_client.py` | Call the Mediator discovery URL (`/.well-known/oauth-protected-resource/mcp/<MCP_ID>`) and read tool approval status, if the Mediator exposes an API ❓ |
+| `src/app/services/metadata_validator.py`, `registry_service.py` | The four save-time checks. Reject with `HTTP 400` before maker-checker. |
+| `src/app/services/capabilities_service.py`, `routers/capabilities.py` | Put `invocation.endpoint`, `invocation.connection_mode`, `policy.auth_scheme` and `policy.auth_grant` in the A1/A2 descriptor. Leave out non-approved tools. Bump `registry_version` so the `ETag` changes. |
+| `src/app/routers/mcp_servers.py` | `POST /api/v1/mcp-servers/{id}/sync-tools`: pulls approval status from the Mediator, or accepts it from an admin ❓ |
+| `src/app/routers/_promotion_helpers.py` | The dry-run and promotion checks from [Section 12](#12-promote-to-dev-environment-and-beyond): server onboarded and tools approved in the target Mediator environment |
+| `tests/` | Unit tests for validation, the descriptor shape (no secrets, endpoint host matches `DEPLOYMENT_ENV`) and the migration |
+
+**No change:** `kafka_publisher.py` and `kafka_outbox_repo.py`, because tools emit no outbox events, and `cache_backend.py`, because invalidation on write already covers the new fields.
+
+### `registry-ui`
+
+| Folder | Change |
+| --- | --- |
+| `src/app/mcp-servers/` | Detail page: **Connection mode** toggle, **Mediator server ID** input, read-only resolved endpoint, approval badge on each discovered tool, and Auth Scope hidden in `mediator` mode. Card list: a "via Mediator" chip. |
+| `src/app/agents/`, `src/app/skills/` | Tools picker: tools that aren't approved are greyed out, with a tooltip giving the reason. Agent form: **IdP agent client ID**. |
+| `src/app/promotions/` | Show the new connection fields in the current-vs-incoming diff |
+| `src/app/settings/` (Tech Ops) | No change. Clear cache already exists. |
+
+---
+
 ## Appendix A. Who Does What
 
 | Party | Responsibilities |
@@ -567,7 +648,7 @@ Proposed dry-run checks for Mediator servers 🛠:
 | **Mediator Ops** | Runs the Mediator. Handles vendor requests, turns on agent mode, sets redirect patterns and rate limits. |
 | **MCP server owner** (domain team, by app ID) | Onboards the server through the wizard, approves tools, manages scopes, callbacks and CORS. Keeps the Registry server record correct. |
 | **Agent owner** (domain team) | Sets up the IdP agent identity, configures the agent in the Registry, sends the expected TPS, handles errors |
-| **Registry team** | Builds the 🛠 changes: new connection fields, tool approval sync, save validation, Redis payload and promotion checks |
+| **Registry team** | Builds the 🛠 changes: new connection fields, tool approval sync, save validation, capability descriptor fields and promotion checks (see Section 13) |
 | **Orchestrator team** | Changes the MCP client: two headers, session handling, token exchange and error handling |
 
 ## Appendix B. Open Questions
@@ -584,3 +665,6 @@ Proposed dry-run checks for Mediator servers 🛠:
 | 8 | Rate limits for heavy agents (Feed and batch) | Agent owners + Mediator Ops |
 | 9 | Do servers keep taking the employee ID as a tool argument, or read it from `X-Agent-Identity`? | Server owners |
 | 10 | Are the starter kit's `tools.yaml` field names final? | Starter kit owners |
+| 11 | Does the orchestrator already refresh from `GET /v1/capabilities` with an ETag, as the spec says, or does it still load a Redis catalogue at pod start? | Orchestrator team |
+| 12 | The orchestrator API spec uses `/v1/capabilities…`, but the service serves `/api/v1/…`. Which path does the orchestrator call? | Registry team |
+| 13 | Are the `invocation` / `policy` field names proposed in Section 5 acceptable in the capability descriptor? | Registry team + Orchestrator team |
